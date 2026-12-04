@@ -1,5 +1,6 @@
 import * as esbuild from 'esbuild'
-import { chmodSync, readdirSync, existsSync, copyFileSync, cpSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, readdirSync, existsSync, copyFileSync, cpSync, mkdirSync, writeFileSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -191,9 +192,47 @@ function copyPluginArtifacts(): void {
   )
 }
 
+function buildMacOSNativeBridge(): void {
+  if (process.platform !== 'darwin') return
+  const src = join(ROOT, 'packages', 'native-macos', 'src', 'libtpl.m')
+  if (!existsSync(src)) return
+  const outDir = join(DIST, 'native')
+  const outPath = join(outDir, 'libtpl.dylib')
+  if (existsSync(outPath) && statSync(outPath).mtimeMs >= statSync(src).mtimeMs) {
+    return
+  }
+  mkdirSync(outDir, { recursive: true })
+  try {
+    execFileSync('xcrun', [
+      '--sdk', 'macosx',
+      'clang',
+      '-arch', 'arm64',
+      '-arch', 'x86_64',
+      '-mmacosx-version-min=12.0',
+      '-fobjc-arc',
+      '-O2',
+      '-Wall', '-Wextra',
+      '-dynamiclib',
+      '-framework', 'Foundation',
+      '-framework', 'WebKit',
+      '-framework', 'Security',
+      '-install_name', '@rpath/libtpl.dylib',
+      '-o', outPath,
+      src,
+    ], { stdio: 'inherit' })
+    console.log('Built macOS native bridge: dist/native/libtpl.dylib (arm64 + x86_64)')
+  } catch (err) {
+    console.warn(
+      'Warning: failed to compile dist/native/libtpl.dylib (install Xcode Command Line Tools for macOS native bridge):',
+      err instanceof Error ? err.message : String(err),
+    )
+  }
+}
+
 async function build() {
   if (isWatch) {
     copyPluginArtifacts()
+    buildMacOSNativeBridge()
     const contexts = await Promise.all([
       esbuild.context(loaderConfig),
       esbuild.context(coreConfig),
@@ -214,6 +253,7 @@ async function build() {
       ...toolConfigs.map(c => esbuild.build(c)),
     ])
     copyPluginArtifacts()
+    buildMacOSNativeBridge()
     for (const config of toolConfigs) {
       if (config.outfile) chmodSync(config.outfile, 0o755)
     }

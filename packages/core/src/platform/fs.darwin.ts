@@ -1,9 +1,15 @@
 /**
  * macOS filesystem implementation.
- * Uses bridge.callSync for reads, Shell.run for writes/stat/mkdir/list/remove.
+ *
+ * Prefers the in-process `libtpl.dylib` native bridge (`WKScriptMessageHandlerWithReply`)
+ * when available: every fs call executes directly via NSFileManager without spawning
+ * `/bin/sh` or triggering Typora 1.14.18's `controller.runCommand` approval dialog.
+ * Falls back to `bridge.callSync('path.readText', ...)` + `Shell.run` on installs
+ * without `libtpl.dylib`.
  */
 
 import type { IFileSystem, FileStats, WalkOptions, DirEntry } from './filesystem.js'
+import { callNative, hasNativeBridge } from './native.darwin.js'
 import { shell } from './shell.js'
 const TAG = '[tpl:fs:darwin]'
 let rgBinaryPromise: Promise<string | null> | null = null
@@ -121,12 +127,23 @@ export class DarwinFS implements IFileSystem {
   }
 
   exists(filepath: string): Promise<boolean> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.exists', { path: filepath }).then(Boolean).catch(() => false)
+    }
     return shell.run(`test -e ${shell.escape(filepath)}`)
       .then(() => true)
       .catch(() => false)
   }
 
   stat(filepath: string): Promise<FileStats> {
+    if (hasNativeBridge()) {
+      return callNative<{ isDirectory: boolean; isFile: boolean; mtimeMs?: number }>('fs.stat', { path: filepath })
+        .then(s => ({
+          isDirectory: () => Boolean(s.isDirectory),
+          isFile: () => Boolean(s.isFile),
+          mtimeMs: s.mtimeMs,
+        }))
+    }
     // BSD stat needs -f format to produce parseable output;
     // default BSD stat output doesn't contain "FileType:" strings.
     return shell.run(`stat -f 'FileType: %HT%nModify: %Sm' -t '%Y-%m-%d %H:%M:%S' ${shell.escape(filepath)}`)
@@ -134,21 +151,33 @@ export class DarwinFS implements IFileSystem {
   }
 
   isDirectory(filepath: string): Promise<boolean> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.isDirectory', { path: filepath }).then(Boolean).catch(() => false)
+    }
     return shell.run(`test -d ${shell.escape(filepath)}`)
       .then(() => true)
       .catch(() => false)
   }
 
   mkdir(dirpath: string): Promise<void> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.mkdir', { path: dirpath }).then(() => {})
+    }
     return shell.run(`mkdir -p ${shell.escape(dirpath)}`) as Promise<any>
   }
 
   list(dirpath: string): Promise<string[]> {
+    if (hasNativeBridge()) {
+      return callNative<string[]>('fs.list', { path: dirpath })
+    }
     return shell.run(`ls ${shell.escape(dirpath)}`)
       .then(out => out.trim().split('\n').filter(Boolean))
   }
 
   async listEntries(dirpath: string): Promise<DirEntry[]> {
+    if (hasNativeBridge()) {
+      return callNative<DirEntry[]>('fs.listEntries', { path: dirpath }).catch(() => [])
+    }
     // `ls -Ap` is a single call that already answers both questions: -A lists
     // dotfiles without `.`/`..`, and -p suffixes directories with a slash, so
     // no per-entry stat is needed. A symlink to a directory is reported as a
@@ -169,6 +198,26 @@ export class DarwinFS implements IFileSystem {
     const maxDepth = opts.maxDepth ?? 20
     const maxFiles = opts.maxFiles ?? 5000
     console.log(TAG, 'walkDir:start', { dirpath, exts, ignore, maxDepth, maxFiles })
+
+    if (hasNativeBridge()) {
+      try {
+        const results = await callNative<string[]>('fs.walkDir', {
+          path: dirpath,
+          exts,
+          ignore,
+          maxDepth,
+          maxFiles,
+        })
+        console.log(TAG, 'walkDir:native-done', {
+          dirpath,
+          count: results.length,
+          sample: results.slice(0, 20),
+        })
+        return results
+      } catch (err) {
+        console.warn(TAG, 'walkDir:native-failed, falling back', { dirpath, err })
+      }
+    }
 
     const rgBinary = await getRgBinary()
     if (rgBinary) {
@@ -241,6 +290,9 @@ export class DarwinFS implements IFileSystem {
   }
 
   readText(filepath: string): Promise<string> {
+    if (hasNativeBridge()) {
+      return callNative<string>('fs.readText', { path: filepath })
+    }
     return Promise.resolve(this.readTextSync(filepath))
   }
 
@@ -249,18 +301,30 @@ export class DarwinFS implements IFileSystem {
   }
 
   writeText(filepath: string, text: string): Promise<void> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.writeText', { path: filepath, text }).then(() => {})
+    }
     return shell.run(`printf '%s' ${shell.escape(text)} > ${shell.escape(filepath)}`) as Promise<any>
   }
 
   appendText(filepath: string, text: string): Promise<void> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.appendText', { path: filepath, text }).then(() => {})
+    }
     return shell.run(`printf '%s' ${shell.escape(text)} >> ${shell.escape(filepath)}`) as Promise<any>
   }
 
   remove(filepath: string): Promise<void> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.remove', { path: filepath }).then(() => {})
+    }
     return shell.run(`rm -rf ${shell.escape(filepath)}`) as Promise<any>
   }
 
   copy(src: string, dest: string): Promise<void> {
+    if (hasNativeBridge()) {
+      return callNative<boolean>('fs.copy', { src, dest }).then(() => {})
+    }
     return shell.run(`cp -r ${shell.escape(src)} ${shell.escape(dest)}`) as Promise<any>
   }
 }

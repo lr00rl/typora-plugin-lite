@@ -16,6 +16,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALLER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$(cd "$INSTALLER_DIR/../../dist" 2>/dev/null && pwd || echo "")"
 PLUGINS_SRC="$(cd "$INSTALLER_DIR/../../plugins" 2>/dev/null && pwd || echo "")"
+NATIVE_SRC="$(cd "$INSTALLER_DIR/../../packages/native-macos/src" 2>/dev/null && pwd || echo "")"
+INJECT_DYLIB_SCRIPT="$INSTALLER_DIR/lib/inject-dylib.mjs"
+DYLIB_INSTALL_NAME="@rpath/libtpl.dylib"
 # shellcheck source=../lib/plugin-artifacts.sh
 source "$SCRIPT_DIR/../lib/plugin-artifacts.sh"
 DATA_DIR="$HOME/Library/Application Support/abnerworks.Typora/plugins"
@@ -127,10 +130,186 @@ backup_html() {
 }
 
 codesign_app() {
+  local dylib="$TYPORA_PATH/Contents/Frameworks/libtpl.dylib"
+  local ent_tmp=""
   info "Re-signing Typora.app (ad-hoc)..."
-  codesign -f -s - "$TYPORA_PATH" 2>/dev/null || true
+
+  # Preserve existing entitlements if the bundle had any.
+  ent_tmp=$(mktemp -t tpl-entitlements)
+  if codesign -d --entitlements :- "$TYPORA_PATH" >"$ent_tmp" 2>/dev/null && [[ -s "$ent_tmp" ]]; then
+    :
+  else
+    rm -f "$ent_tmp"
+    ent_tmp=""
+  fi
+
+  if [[ -f "$dylib" ]]; then
+    if ! codesign -f -s - "$dylib"; then
+      [[ -n "$ent_tmp" ]] && rm -f "$ent_tmp"
+      err "Failed to sign $dylib"
+      return 1
+    fi
+  fi
+
+  local sign_rc=0
+  if [[ -n "$ent_tmp" ]]; then
+    codesign -f -s - --entitlements "$ent_tmp" "$TYPORA_PATH" || sign_rc=$?
+    rm -f "$ent_tmp"
+  else
+    codesign -f -s - "$TYPORA_PATH" || sign_rc=$?
+  fi
+  if [[ "$sign_rc" -ne 0 ]]; then
+    err "Failed to re-sign $TYPORA_PATH (exit $sign_rc)"
+    return 1
+  fi
+
   xattr -cr "$TYPORA_PATH" 2>/dev/null || true
-  ok "Typora re-signed"
+
+  if ! codesign --verify --deep --strict "$TYPORA_PATH" 2>&1; then
+    err "Code signature verification failed for $TYPORA_PATH"
+    return 1
+  fi
+  ok "Typora re-signed and verified"
+}
+
+app_bundle_version() {
+  /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$TYPORA_PATH/Contents/Info.plist" 2>/dev/null || echo "unknown"
+}
+
+find_node() {
+  local node_bin
+  node_bin=$(command -v node 2>/dev/null || true)
+  if [[ -n "$node_bin" ]]; then
+    echo "$node_bin"
+    return 0
+  fi
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [[ -x "$candidate" ]]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+install_native_bridge() {
+  local bin="$TYPORA_PATH/Contents/MacOS/Typora"
+  local fw_dir="$TYPORA_PATH/Contents/Frameworks"
+  local dest="$fw_dir/libtpl.dylib"
+  local src_dylib="${DIST_DIR:+$DIST_DIR/native/libtpl.dylib}"
+
+  if [[ ! -f "$bin" ]]; then
+    warn "Typora binary not found at $bin; skipping native bridge"
+    return 0
+  fi
+
+  if [[ -z "$src_dylib" || ! -f "$src_dylib" ]]; then
+    if [[ -n "$NATIVE_SRC" && -f "$NATIVE_SRC/libtpl.m" ]] && xcrun -f clang >/dev/null 2>&1; then
+      info "Compiling libtpl.dylib from source..."
+      mkdir -p "$fw_dir"
+      xcrun --sdk macosx clang -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 -fobjc-arc -O2 \
+        -dynamiclib -framework Foundation -framework WebKit -framework Security \
+        -install_name "$DYLIB_INSTALL_NAME" \
+        -o "$dest" "$NATIVE_SRC/libtpl.m"
+    else
+      err "libtpl.dylib not found in dist/native/ and clang/source unavailable; run 'pnpm build' first."
+      exit 1
+    fi
+  else
+    mkdir -p "$fw_dir"
+    cp "$src_dylib" "$dest"
+  fi
+  ok "Native bridge installed: $dest"
+
+  local node_bin
+  node_bin=$(find_node) || {
+    err "Node.js is required to inject LC_LOAD_WEAK_DYLIB into $bin"
+    exit 1
+  }
+  [[ -f "$INJECT_DYLIB_SCRIPT" ]] || {
+    err "Missing helper script: $INJECT_DYLIB_SCRIPT"
+    exit 1
+  }
+
+  local backup_dir="$DATA_DIR/backups"
+  local backup="$backup_dir/Typora.orig"
+  local backup_meta="$backup_dir/Typora.orig.meta"
+  local cur_ver
+  cur_ver=$(app_bundle_version)
+  mkdir -p "$backup_dir"
+  chmod 700 "$backup_dir" 2>/dev/null || true
+
+  # Migrate any legacy in-bundle backup out of Contents/MacOS/ so codesign --deep
+  # does not see an unsigned Mach-O sibling inside the app bundle.
+  if [[ -f "${bin}.tpl-backup" ]]; then
+    if [[ ! -f "$backup" ]]; then
+      mv "${bin}.tpl-backup" "$backup"
+      ok "Moved binary backup out of bundle to: $backup"
+    else
+      rm -f "${bin}.tpl-backup"
+    fi
+  fi
+
+  # Refresh backup whenever the on-disk binary is unpatched (fresh install or Typora update).
+  if ! "$node_bin" "$INJECT_DYLIB_SCRIPT" check "$bin" "$DYLIB_INSTALL_NAME" >/dev/null 2>&1; then
+    cp -p "$bin" "$backup"
+    local sha
+    sha=$(shasum -a 256 "$backup" | awk '{print $1}')
+    printf 'version=%s\nsha256=%s\n' "$cur_ver" "$sha" > "$backup_meta"
+    chmod 600 "$backup" "$backup_meta" 2>/dev/null || true
+    ok "Binary backup created: $backup (build $cur_ver)"
+  fi
+
+  "$node_bin" "$INJECT_DYLIB_SCRIPT" inject "$bin" "$DYLIB_INSTALL_NAME" >/dev/null
+  ok "Injected LC_LOAD_WEAK_DYLIB ($DYLIB_INSTALL_NAME) into $bin"
+}
+
+remove_native_bridge() {
+  local bin="$TYPORA_PATH/Contents/MacOS/Typora"
+  local backup="$DATA_DIR/backups/Typora.orig"
+  local backup_meta="$DATA_DIR/backups/Typora.orig.meta"
+  local legacy_backup="${bin}.tpl-backup"
+  local dylib="$TYPORA_PATH/Contents/Frameworks/libtpl.dylib"
+
+  rm -f "$legacy_backup"
+
+  if [[ -f "$bin" ]]; then
+    local node_bin removed=false
+    node_bin=$(find_node 2>/dev/null || true)
+    if [[ -n "$node_bin" && -f "$INJECT_DYLIB_SCRIPT" ]]; then
+      if "$node_bin" "$INJECT_DYLIB_SCRIPT" remove "$bin" "$DYLIB_INSTALL_NAME" >/dev/null; then
+        if ! "$node_bin" "$INJECT_DYLIB_SCRIPT" check "$bin" "$DYLIB_INSTALL_NAME" >/dev/null 2>&1; then
+          removed=true
+          ok "Removed $DYLIB_INSTALL_NAME load command from $bin"
+        fi
+      fi
+    fi
+
+    if [[ "$removed" == true ]]; then
+      rm -f "$backup" "$backup_meta"
+    elif [[ -f "$backup" && -f "$backup_meta" ]]; then
+      local cur_ver saved_ver saved_sha actual_sha
+      cur_ver=$(app_bundle_version)
+      saved_ver=$(awk -F= '$1=="version"{print $2}' "$backup_meta" 2>/dev/null || true)
+      saved_sha=$(awk -F= '$1=="sha256"{print $2}' "$backup_meta" 2>/dev/null || true)
+      actual_sha=$(shasum -a 256 "$backup" | awk '{print $1}')
+      if [[ -n "$saved_sha" && "$saved_sha" == "$actual_sha" && "$saved_ver" == "$cur_ver" ]]; then
+        cp -p "$backup" "$bin"
+        rm -f "$backup" "$backup_meta"
+        ok "Restored verified Typora binary from backup (build $cur_ver)"
+      else
+        err "Could not remove $DYLIB_INSTALL_NAME in-place and backup failed integrity/version check (backup=$saved_ver, app=$cur_ver). Keeping backup at $backup."
+        return 1
+      fi
+    else
+      warn "Could not verify removal of $DYLIB_INSTALL_NAME from $bin; keeping any backup intact"
+    fi
+  fi
+
+  if [[ -f "$dylib" ]]; then
+    rm -f "$dylib"
+    ok "Removed $dylib"
+  fi
 }
 
 copy_dist() {
@@ -149,14 +328,14 @@ copy_dist() {
     local old_manifest="$tpl/builtin-plugins.json"
     for mf in "$manifest" "$old_manifest"; do
       if [[ -f "$mf" ]]; then
-        # Parse JSON array: ["foo","bar"] → foo bar
-        local names
-        names=$(python3 -c "import json,sys; [print(n) for n in json.load(open(sys.argv[1]))]" "$mf" 2>/dev/null || true)
-        for name in $names; do
+        # Parse JSON array: ["foo","bar"] -> one safe plugin name per line
+        local name
+        while IFS= read -r name; do
+          [[ "$name" =~ ^[A-Za-z0-9._-]+$ && "$name" != "." && "$name" != ".." ]] || continue
           if [[ -d "$tpl/plugins/$name" ]]; then
-            rm -rf "$tpl/plugins/$name"
+            rm -rf "${tpl:?}/plugins/$name"
           fi
-        done
+        done < <(python3 -c "import json,sys; [print(n) for n in json.load(open(sys.argv[1])) if isinstance(n, str)]" "$mf" 2>/dev/null || true)
       fi
     done
   fi
@@ -192,11 +371,13 @@ cmd_install() {
   backup_html
   copy_dist
   inject_script
+  install_native_bridge
   codesign_app
   seed_theme_pack "$INSTALLER_DIR/lib/seed-theme-pack.mjs"
   echo ""
   ok "Installation complete! Restart Typora to activate."
   info "Runtime: $HTML_DIR/tpl/"
+  info "Native:  $TYPORA_PATH/Contents/Frameworks/libtpl.dylib"
   info "Data:    $DATA_DIR/data/"
 }
 
@@ -204,6 +385,7 @@ cmd_repair() {
   ok "=== typora-plugin-lite · macOS repair ==="
   copy_dist
   inject_script
+  install_native_bridge
   codesign_app
   seed_theme_pack "$INSTALLER_DIR/lib/seed-theme-pack.mjs"
   ok "Repair complete!"
@@ -216,6 +398,7 @@ cmd_uninstall() {
     rm -rf "$HTML_DIR/tpl"
     ok "Removed $HTML_DIR/tpl/"
   fi
+  remove_native_bridge
   codesign_app
   echo ""
   ok "Uninstall complete!"

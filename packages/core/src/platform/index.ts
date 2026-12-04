@@ -9,6 +9,8 @@ export type { IShell } from './shell.js'
 export type { IPath } from './path.js'
 
 import { IS_MAC, getPluginsDir, getBuiltinPluginsDir, getBaseUrl, getDataDir } from './detect.js'
+export { hasNativeBridge, getNativeBridgeInfo } from './native.darwin.js'
+export type { NativeBridgeClaim } from './native.darwin.js'
 import { DarwinFS } from './fs.darwin.js'
 import { NodeFS } from './fs.node.js'
 import type { IFileSystem } from './filesystem.js'

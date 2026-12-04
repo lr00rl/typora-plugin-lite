@@ -52,6 +52,27 @@ export class PluginManager {
     this.lifecycleState = new PluginLifecycleStateStore(deps.platform)
   }
 
+  /**
+   * Read the installer-written `builtin-plugins.json` list next to `plugins/`
+   * when available so plugin discovery works even without directory-listing
+   * support. Falls back to `fs.list(dir)` if the manifest list is absent.
+   */
+  private async readBuiltinPluginList(builtinDir: string): Promise<string[] | null> {
+    try {
+      const normalized = builtinDir.replace(/\/+$/, '')
+      const tplDir = this.platform.path.dirname(normalized)
+      const listPath = this.platform.path.join(tplDir, 'builtin-plugins.json')
+      const text = await this.platform.fs.readText(listPath)
+      const parsed = JSON.parse(text)
+      if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === 'string')) {
+        return parsed
+      }
+    } catch {
+      // Fall back to directory scanning.
+    }
+    return null
+  }
+
   /** Scan a single plugins directory for manifest.json files. */
   private async scanDir(dir: string): Promise<string[]> {
     try {
@@ -71,8 +92,16 @@ export class PluginManager {
     console.log('[tpl:manager]', 'scan:start', { builtinDir, userDir })
     await this.lifecycleState.load()
 
-    // Scan both builtin and user plugin directories
-    const builtinEntries = builtinDir ? await this.scanDir(builtinDir) : []
+    // Union builtin-plugins.json with directory scanning so newly added plugins
+    // on disk are never hidden by a stale list, while still succeeding if fs.list fails.
+    let builtinEntries: string[] = []
+    if (builtinDir) {
+      const [listed, scanned] = await Promise.all([
+        this.readBuiltinPluginList(builtinDir),
+        this.scanDir(builtinDir),
+      ])
+      builtinEntries = [...new Set([...(listed ?? []), ...scanned])]
+    }
     const userEntries = (userDir && userDir !== builtinDir) ? await this.scanDir(userDir) : []
 
     // Merge: map each entry to its parent directory for manifest resolution

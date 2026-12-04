@@ -79,6 +79,65 @@ if [[ -d "$TPL_DIR" ]]; then
   ok "Removed $TPL_DIR"
 fi
 
+# --- remove macOS native bridge (libtpl.dylib + load command) ---------------
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+INJECT_DYLIB_SCRIPT="$SCRIPT_DIR/../lib/inject-dylib.mjs"
+BIN_FILE="$TYPORA_PATH/Contents/MacOS/Typora"
+DATA_BACKUP="$HOME/Library/Application Support/abnerworks.Typora/plugins/backups/Typora.orig"
+DATA_BACKUP_META="$HOME/Library/Application Support/abnerworks.Typora/plugins/backups/Typora.orig.meta"
+LEGACY_BACKUP="${BIN_FILE}.tpl-backup"
+DYLIB_FILE="$TYPORA_PATH/Contents/Frameworks/libtpl.dylib"
+
+rm -f "$LEGACY_BACKUP"
+if [[ -f "$BIN_FILE" ]]; then
+  REMOVED=false
+  if [[ -f "$INJECT_DYLIB_SCRIPT" ]]; then
+    NODE_BIN=$(command -v node 2>/dev/null || true)
+    if [[ -z "$NODE_BIN" && -x /opt/homebrew/bin/node ]]; then NODE_BIN=/opt/homebrew/bin/node; fi
+    if [[ -z "$NODE_BIN" && -x /usr/local/bin/node ]]; then NODE_BIN=/usr/local/bin/node; fi
+    if [[ -n "$NODE_BIN" ]]; then
+      if "$NODE_BIN" "$INJECT_DYLIB_SCRIPT" remove "$BIN_FILE" "@rpath/libtpl.dylib" >/dev/null; then
+        if ! "$NODE_BIN" "$INJECT_DYLIB_SCRIPT" check "$BIN_FILE" "@rpath/libtpl.dylib" >/dev/null 2>&1; then
+          REMOVED=true
+          ok "Removed @rpath/libtpl.dylib load command"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ "$REMOVED" == true ]]; then
+    rm -f "$DATA_BACKUP" "$DATA_BACKUP_META"
+  elif [[ -f "$DATA_BACKUP" && -f "$DATA_BACKUP_META" ]]; then
+    CUR_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$TYPORA_PATH/Contents/Info.plist" 2>/dev/null || echo "unknown")
+    SAVED_VER=$(awk -F= '$1=="version"{print $2}' "$DATA_BACKUP_META" 2>/dev/null || true)
+    SAVED_SHA=$(awk -F= '$1=="sha256"{print $2}' "$DATA_BACKUP_META" 2>/dev/null || true)
+    ACTUAL_SHA=$(shasum -a 256 "$DATA_BACKUP" | awk '{print $1}')
+    if [[ -n "$SAVED_SHA" && "$SAVED_SHA" == "$ACTUAL_SHA" && "$SAVED_VER" == "$CUR_VER" ]]; then
+      cp -p "$DATA_BACKUP" "$BIN_FILE"
+      rm -f "$DATA_BACKUP" "$DATA_BACKUP_META"
+      ok "Restored verified Typora binary from backup (build $CUR_VER)"
+    else
+      err "Failed to remove @rpath/libtpl.dylib and backup did not pass version/hash verification. Leaving backup at $DATA_BACKUP."
+      exit 1
+    fi
+  fi
+fi
+
+if [[ -f "$DYLIB_FILE" ]]; then
+  rm -f "$DYLIB_FILE"
+  ok "Removed $DYLIB_FILE"
+fi
+
+if ! codesign -f -s - "$TYPORA_PATH"; then
+  err "Failed to re-sign $TYPORA_PATH"
+  exit 1
+fi
+xattr -cr "$TYPORA_PATH" 2>/dev/null || true
+if ! codesign --verify --deep --strict "$TYPORA_PATH" 2>&1; then
+  err "Code signature verification failed for $TYPORA_PATH"
+  exit 1
+fi
+
 echo ""
 ok "typora-plugin-lite uninstalled successfully!"
 info "Restart Typora to complete."

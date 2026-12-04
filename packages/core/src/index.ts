@@ -2,6 +2,7 @@
 // Registers on window.__tpl for IIFE-based loading (WKWebView doesn't support file:// ESM)
 
 import { IS_MAC, IS_NODE, getHomedir, platform } from './platform/index.js'
+import { claimNativeBridge, getNativeBridgeInfo } from './platform/native.darwin.js'
 import { Plugin } from './plugin/plugin.js'
 import type { PluginManifest, LoadingStrategy } from './plugin/manifest.js'
 import { PluginManager } from './plugin/manager.js'
@@ -87,6 +88,14 @@ export async function bootstrap(): Promise<TplApp> {
   const TAG = '[tpl:core]'
   console.log(TAG, 'bootstrapping...')
   console.log(TAG, 'platform:', IS_MAC ? 'macOS (WKWebView)' : 'Win/Linux (Electron)')
+  if (IS_MAC) {
+    const native = getNativeBridgeInfo()
+    console.log(
+      TAG,
+      'macos native bridge:',
+      native ? `libtpl.dylib ${native.version} (pid=${native.pid})` : 'unavailable (falling back to Typora bridge)',
+    )
+  }
   console.log(TAG, 'baseUrl:', platform.baseUrl)
   console.log(TAG, 'pluginsDir:', platform.pluginsDir)
   console.log(TAG, 'dataDir:', platform.dataDir)
@@ -141,6 +150,12 @@ function showLoadedToast(pluginCount: number): void {
     toast.style.opacity = '0'
     setTimeout(() => toast.remove(), 300)
   }, 3000)
+}
+
+// Claim the macOS native bridge nonce immediately on script load (before
+// Typora renders any user document) so the one-shot window hook is wiped.
+if (IS_MAC) {
+  claimNativeBridge()
 }
 
 // Register on window for IIFE access
